@@ -432,6 +432,13 @@ impl LeanState {
                 continue;
             }
 
+            // leanSpec rejects the block (EMPTY_AGGREGATION_BITS) when a vote that passes
+            // the filters above names no validator.
+            ensure!(
+                attestation.aggregation_bits.num_set_bits() > 0,
+                "Aggregated attestation must reference at least one validator"
+            );
+
             // Track attempts to justify new hashes
             let justifications = justifications_map
                 .entry(attestation.target().root)
@@ -1139,5 +1146,61 @@ mod test {
 
         // state_root remains zero until the next process_slot call
         assert_eq!(genesis_state.latest_block_header.state_root, B256::ZERO);
+    }
+
+    /// A vote that passes every filter but sets no aggregation bit rejects the block, as
+    /// leanSpec does with EMPTY_AGGREGATION_BITS (both all-false and zero-length bits).
+    #[test]
+    fn test_empty_aggregation_bits_reject_block() -> anyhow::Result<()> {
+        for bits_length in [4, 0] {
+            let mut state = LeanState::generate_genesis(0, Some(generate_default_validators(4)));
+
+            state.process_slots(1)?;
+            let genesis_root = state.latest_block_header.tree_hash_root();
+            state.process_block(&Block {
+                slot: 1,
+                proposer_index: 1,
+                parent_root: genesis_root,
+                state_root: B256::ZERO,
+                body: BlockBody {
+                    attestations: VariableList::empty(),
+                    #[cfg(feature = "reth")]
+                    execution_payload: Default::default(),
+                },
+            })?;
+
+            state.process_slots(2)?;
+            let block_1_root = state.latest_block_header.tree_hash_root();
+            let block_1_checkpoint = Checkpoint {
+                slot: 1,
+                root: block_1_root,
+            };
+            let result = state.process_block(&Block {
+                slot: 2,
+                proposer_index: 2,
+                parent_root: block_1_root,
+                state_root: B256::ZERO,
+                body: BlockBody {
+                    attestations: VariableList::new(vec![AggregatedAttestation {
+                        aggregation_bits: BitList::with_capacity(bits_length).unwrap(),
+                        message: AttestationData {
+                            slot: 2,
+                            head: block_1_checkpoint,
+                            source: Checkpoint {
+                                slot: 0,
+                                root: genesis_root,
+                            },
+                            target: block_1_checkpoint,
+                        },
+                    }])
+                    .map_err(|err| anyhow!("Failed to get aggregated attestation {err:?}"))?,
+                    #[cfg(feature = "reth")]
+                    execution_payload: Default::default(),
+                },
+            });
+
+            assert!(result.is_err(), "bits_length={bits_length}");
+        }
+        Ok(())
     }
 }
