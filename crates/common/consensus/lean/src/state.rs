@@ -432,6 +432,17 @@ impl LeanState {
                 continue;
             }
 
+            // An attestation that reaches this point must name at least one validator.
+            // The spec rejects an all-false or zero-length aggregation bitfield here with
+            // EMPTY_AGGREGATION_BITS (AggregationBits.to_validator_indices); mirror that so
+            // the block is rejected rather than silently counted as a no-op.
+            if attestation.aggregation_bits.num_set_bits() == 0 {
+                return Err(anyhow!(
+                    "Aggregated attestation must reference at least one validator \
+                     (EMPTY_AGGREGATION_BITS)"
+                ));
+            }
+
             // Track attempts to justify new hashes
             let justifications = justifications_map
                 .entry(attestation.target().root)
@@ -639,6 +650,105 @@ mod test {
         let result = state.process_attestations(&[]);
 
         assert!(result.is_err());
+        Ok(())
+    }
+
+    // Mirrors leanSpec tests/consensus/lstar/state_transition/test_aggregation_bits.py::
+    // test_all_false_aggregation_bits_rejects_block and
+    // test_zero_length_aggregation_bits_rejects_block, which require the block to be
+    // REJECTED with EMPTY_AGGREGATION_BITS at the state-transition level.
+    //
+    // The attestation below passes every 3SF vote filter (justified source, unjustified
+    // on-chain target, target slot after source, justifiable target), so the spec reaches
+    // AggregationBits.to_validator_indices(), which raises EMPTY_AGGREGATION_BITS.
+    //
+    // These tests reproduce that scenario against ream and assert the block is rejected,
+    // guarding the EMPTY_AGGREGATION_BITS check added in process_attestations.
+    fn empty_bits_attestation_block(
+        state: &LeanState,
+        genesis_root: B256,
+        block_1_root: B256,
+        aggregation_bits: BitList<U4096>,
+    ) -> Block {
+        let _ = state;
+        Block {
+            slot: 2,
+            proposer_index: 2,
+            parent_root: block_1_root,
+            state_root: B256::ZERO,
+            body: BlockBody {
+                attestations: VariableList::new(vec![AggregatedAttestation {
+                    aggregation_bits,
+                    message: AttestationData {
+                        slot: 2,
+                        head: Checkpoint {
+                            slot: 1,
+                            root: block_1_root,
+                        },
+                        source: Checkpoint {
+                            slot: 0,
+                            root: genesis_root,
+                        },
+                        target: Checkpoint {
+                            slot: 1,
+                            root: block_1_root,
+                        },
+                    },
+                }])
+                .unwrap(),
+                #[cfg(feature = "reth")]
+                execution_payload: Default::default(),
+            },
+        }
+    }
+
+    fn run_empty_bits_case(aggregation_bits: BitList<U4096>) -> anyhow::Result<()> {
+        let mut state = LeanState::generate_genesis(0, Some(generate_default_validators(4)));
+
+        // genesis -> block_1 (slot 1)
+        state.process_slots(1)?;
+        let genesis_root = state.latest_block_header.tree_hash_root();
+        state.process_block(&Block {
+            slot: 1,
+            proposer_index: 1,
+            parent_root: genesis_root,
+            state_root: B256::ZERO,
+            body: BlockBody {
+                attestations: VariableList::empty(),
+                #[cfg(feature = "reth")]
+                execution_payload: Default::default(),
+            },
+        })?;
+
+        // -> block_2 (slot 2) carrying an attestation for block_1 with empty bits
+        state.process_slots(2)?;
+        let block_1_root = state.latest_block_header.tree_hash_root();
+        let block_2 =
+            empty_bits_attestation_block(&state, genesis_root, block_1_root, aggregation_bits);
+
+        // The attestation passes every vote filter, so the empty bitfield must reject the block.
+        state.process_block(&block_2)
+    }
+
+    #[test]
+    fn test_all_false_aggregation_bits_rejects_block() -> anyhow::Result<()> {
+        // 4-bit, all-false bitfield (spec: test_all_false_aggregation_bits_rejects_block).
+        let bits = BitList::<U4096>::with_capacity(4).map_err(|err| anyhow!("{err:?}"))?;
+        assert!(
+            run_empty_bits_case(bits).is_err(),
+            "block with an all-false aggregation bitfield must be rejected"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_length_aggregation_bits_rejects_block() -> anyhow::Result<()> {
+        // Zero-length bitfield (spec: test_zero_length_aggregation_bits_rejects_block).
+        let bits = BitList::<U4096>::with_capacity(0).map_err(|err| anyhow!("{err:?}"))?;
+        assert!(
+            run_empty_bits_case(bits).is_err(),
+            "block with a zero-length aggregation bitfield must be rejected"
+        );
         Ok(())
     }
 
